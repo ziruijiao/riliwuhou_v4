@@ -1,8 +1,5 @@
 import { KNOWLEDGE } from './knowledge-base.js';
 import { solveMath, gcd, lcm } from './math-engine.js';
-import { findSensitiveWord } from './sensitive-filter.js?v=4.0.9';
- //请不要篡改源代码哦 
-const SAFETY_REJECTION_MESSAGE='您的问题涉嫌违规，我不能给你回答，如果你认为不违规，请联系zirui@goodemail.de5.net';
 const jokes = [
   "为什么程序员分不清万圣节和圣诞节？Oct 31 = Dec 25",
   "程序员喜欢黑暗模式，因为光会吸引bugs",
@@ -116,11 +113,21 @@ function bigrams(s){ const x=normalize(s).replace(/\s/g,''); const a=[]; for(let
 function dice(a,b){ const A=bigrams(a), B=bigrams(b); if(!A.length||!B.length) return 0; const c=[...A]; let hit=0; for(const x of B){ const i=c.indexOf(x); if(i>=0){hit++;c.splice(i,1);} } return 2*hit/(A.length+B.length); }
 function keywordScore(q,item){
   const n=normalize(q); let s=dice(n,item.title)*1.3;
-  for(const tag of item.tags){ const t=tag.toLowerCase(); if(n.includes(t)) s += Math.min(.8,.25+t.length*.035); else s += dice(n,t)*.25; }
+  for(const tag of item.tags){ const t=tag.toLowerCase(); if(t.length>=2 && n.includes(t)) s += Math.min(.8,.25+t.length*.035); else if(t.length>=2) s += dice(n,t)*.25; }
   return s;
 }
-function pickKnowledgeFrom(entries,q){ return entries.map((x,index)=>({x,index,s:keywordScore(q,x)})).sort((a,b)=>b.s-a.s||b.index-a.index)[0]; }
-function pickKnowledge(q){ return pickKnowledgeFrom(knowledgeEntries,q); }
+function pickKnowledgeFrom(entries,q){
+  let best=null;
+  for(let index=0;index<entries.length;index++){
+    const x=entries[index], s=keywordScore(q,x);
+    if(!best || s>=best.s) best={x,index,s};
+  }
+  return best;
+}
+function pickKnowledge(q){
+  // 长文本仅提取开头部分用于静态知识匹配，避免重复字符串相似度运算造成主线程阻塞。
+  return pickKnowledgeFrom(knowledgeEntries,normalize(q).slice(0, 500));
+}
 function detectIntent(q){
   const n=normalize(q); const score={};
   for(const it of INTENTS){ score[it.id]=0; for(const w of it.words) if(n.includes(w)) score[it.id]+= w.length>3?2:1; }
@@ -166,7 +173,7 @@ function md(text){
   close(); return html;
 }
 
-function searchActions(q){ const text=String(q||'').trim(); return [
+function searchActions(q){ const text=String(q||'').trim().slice(0, 600); return [
   {label:'百度检索',url:`https://www.baidu.com/s?${new URLSearchParams({wd:text})}`},
   {label:'360 搜索',url:`https://www.so.com/s?${new URLSearchParams({q:text})}`}
 ]; }
@@ -175,8 +182,11 @@ function unitConversion(q){
   let m=q.match(/(-?\d+(?:\.\d+)?)\s*(毫米|厘米|千米|公里|米|mm|cm|km|m|克|千克|公斤|g|kg|秒|分钟|小时|s|min|h)\s*(?:等于|换算成|转成|到|=|是多少)?\s*(毫米|厘米|千米|公里|米|mm|cm|km|m|克|千克|公斤|g|kg|秒|分钟|小时|s|min|h)/i);
   if(!m) return null;
   const v=Number(m[1]), a=m[2].toLowerCase(), b=m[3].toLowerCase();
+  if (!Number.isFinite(v)) return {text:'数字超出可计算范围。',confidence:.99};
   const same=groups.some(g=>g.has(a)&&g.has(b)); if(!same) return {text:'这两个单位不属于同一物理量，不能直接换算。',confidence:.98};
-  const ans=v*units[a]/units[b]; return {text:`${v} ${m[2]} = **${Number(ans.toPrecision(12))} ${m[3]}**。`,confidence:.99};
+  const ans=v*units[a]/units[b];
+  if (!Number.isFinite(ans)) return {text:'换算结果超出可计算范围。',confidence:.99};
+  return {text:`${v} ${m[2]} = **${Number(ans.toPrecision(12))} ${m[3]}**。`,confidence:.99};
 }
 
 function dateAnswer(q){
@@ -217,22 +227,116 @@ function codeDiagnostics(q){
 }
 
 function generateCode(q, intent){
-  const lang = /python/i.test(q)?'python': /javascript|\bjs\b/i.test(q)?'javascript': /java(?!script)/i.test(q)?'java': 'cpp';
-  const isAsk=/(写|实现|代码|示例|程序)/.test(q);
-  if(!isAsk) return null;
-  if(/二分/.test(q)){
-    const code = lang==='python' ? `def binary_search(a, target):\n    left, right = 0, len(a) - 1\n    while left <= right:\n        mid = left + (right - left) // 2\n        if a[mid] == target:\n            return mid\n        if a[mid] < target:\n            left = mid + 1\n        else:\n            right = mid - 1\n    return -1` : `#include <vector>\nusing namespace std;\n\nint binarySearch(const vector<int>& a, int target) {\n    int left = 0, right = static_cast<int>(a.size()) - 1;\n    while (left <= right) {\n        int mid = left + (right - left) / 2;\n        if (a[mid] == target) return mid;\n        if (a[mid] < target) left = mid + 1;\n        else right = mid - 1;\n    }\n    return -1;\n}`;
-    return {text:`二分查找的前提是搜索空间有序或具有单调性。下面这版把边界写得比较稳：\n\n\`\`\`${lang}\n${code}\n\`\`\`\n\n时间复杂度是 **O(log n)**，额外空间 **O(1)**。`,confidence:.96};
+  if(!/(写|实现|代码|示例|程序)/.test(q)) return null;
+  const lang=/python/i.test(q)?'python':/javascript|\bjs\b/i.test(q)?'javascript':/java(?!script)/i.test(q)?'java':'cpp';
+  const templates={
+    binary:{
+      python:`def binary_search(a, target):
+    left, right = 0, len(a) - 1
+    while left <= right:
+        mid = (left + right) // 2
+        if a[mid] == target:
+            return mid
+        if a[mid] < target:
+            left = mid + 1
+        else:
+            right = mid - 1
+    return -1`,
+      javascript:`function binarySearch(a, target) {
+  let left = 0, right = a.length - 1;
+  while (left <= right) {
+    const mid = left + Math.floor((right - left) / 2);
+    if (a[mid] === target) return mid;
+    if (a[mid] < target) left = mid + 1;
+    else right = mid - 1;
   }
-  if(/最大公约数|gcd/.test(q)){
-    const code=lang==='python'?`def gcd(a, b):\n    while b:\n        a, b = b, a % b\n    return abs(a)`:`#include <numeric>\n#include <cstdlib>\n\nlong long gcd2(long long a, long long b) {\n    a = std::llabs(a); b = std::llabs(b);\n    while (b) {\n        long long r = a % b;\n        a = b; b = r;\n    }\n    return a;\n}`;
-    return {text:`可以用欧几里得算法：\n\n\`\`\`${lang}\n${code}\n\`\`\`\n\n它反复利用 \`gcd(a,b)=gcd(b,a mod b)\`，复杂度很低。`,confidence:.96};
+  return -1;
+}`,
+      java:`static int binarySearch(int[] a, int target) {
+    int left = 0, right = a.length - 1;
+    while (left <= right) {
+        int mid = left + (right - left) / 2;
+        if (a[mid] == target) return mid;
+        if (a[mid] < target) left = mid + 1;
+        else right = mid - 1;
+    }
+    return -1;
+}`,
+      cpp:`#include <vector>
+int binarySearch(const std::vector<int>& a, int target) {
+    int left = 0, right = static_cast<int>(a.size()) - 1;
+    while (left <= right) {
+        int mid = left + (right - left) / 2;
+        if (a[mid] == target) return mid;
+        if (a[mid] < target) left = mid + 1;
+        else right = mid - 1;
+    }
+    return -1;
+}`
+    },
+    gcd:{
+      python:`def gcd(a, b):
+    while b:
+        a, b = b, a % b
+    return abs(a)`,
+      javascript:`function gcd(a, b) {
+  a = Math.abs(a); b = Math.abs(b);
+  while (b !== 0) [a, b] = [b, a % b];
+  return a;
+}`,
+      java:`static long gcd(long a, long b) {
+    a = Math.abs(a); b = Math.abs(b);
+    while (b != 0) {
+        long r = a % b;
+        a = b; b = r;
+    }
+    return a;
+}`,
+      cpp:`#include <numeric>
+#include <cstdlib>
+long long gcd2(long long a, long long b) {
+    return std::gcd(a, b);
+}`
+    },
+    prime:{
+      python:`def is_prime(n):
+    if n < 2:
+        return False
+    d = 2
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 1
+    return True`,
+      javascript:`function isPrime(n) {
+  if (!Number.isSafeInteger(n) || n < 2) return false;
+  for (let d = 2; d <= n / d; d++) {
+    if (n % d === 0) return false;
   }
-  if(/质数|素数/.test(q)){
-    const code=lang==='python'?`def is_prime(n):\n    if n < 2:\n        return False\n    d = 2\n    while d * d <= n:\n        if n % d == 0:\n            return False\n        d += 1\n    return True`:`bool isPrime(long long n) {\n    if (n < 2) return false;\n    for (long long d = 2; d * d <= n; ++d) {\n        if (n % d == 0) return false;\n    }\n    return true;\n}`;
-    return {text:`判断单个整数是否为质数时，只需要试除到 √n：\n\n\`\`\`${lang}\n${code}\n\`\`\``,confidence:.94};
-  }
-  return null;
+  return true;
+}`,
+      java:`static boolean isPrime(long n) {
+    if (n < 2) return false;
+    for (long d = 2; d <= n / d; d++) {
+        if (n % d == 0) return false;
+    }
+    return true;
+}`,
+      cpp:`bool isPrime(long long n) {
+    if (n < 2) return false;
+    for (long long d = 2; d <= n / d; ++d) {
+        if (n % d == 0) return false;
+    }
+    return true;
+}`
+    }
+  };
+  let kind, intro, ending='';
+  if(/二分/.test(q)){kind='binary';intro='二分查找要求数组已经有序，返回目标值的下标（未找到返回 -1）：';ending='\n\n时间复杂度 **O(log n)**，额外空间 **O(1)**。';}
+  else if(/最大公约数|gcd/.test(q)){kind='gcd';intro='可以使用欧几里得算法：';}
+  else if(/质数|素数/.test(q)){kind='prime';intro='判断单个整数是否为质数，只需试除到 √n：';}
+  else return null;
+  return {text:`${intro}\n\n\`\`\`${lang}\n${templates[kind][lang]}\n\`\`\`${ending}`,confidence:.95};
 }
 
 function learningPlan(q){
@@ -275,20 +379,11 @@ export class LocalAI {
         return {html:md(text),rawText:text,intent,confidence:.92,actions:[],source:'数学引擎'};
       }
     }
-    const knowledgeHit=pickKnowledgeFrom(KNOWLEDGE,raw);
-    if(knowledgeHit?.s>.72){
-      const text=`### ${knowledgeHit.x.title}\n${knowledgeHit.x.text}`;
-      return {html:md(text),rawText:text,intent:{id:'knowledge',label:'本地知识库'},confidence:Math.min(.94,.58+knowledgeHit.s*.2),actions:[],source:'本地知识库'};
-    }
-    let sensitiveWord;
-    try { sensitiveWord=await findSensitiveWord(raw); }
-    catch(err){ const message=`本地安全词库暂时无法加载，未能完成内容检查：${err.message||String(err)}`; return {html:md(message),rawText:message,intent:{id:'error',label:'安全检查失败'},confidence:0,actions:[],source:'本地引擎'}; }
-    if(sensitiveWord) return {html:md(SAFETY_REJECTION_MESSAGE),rawText:SAFETY_REJECTION_MESSAGE,intent:{id:'safety',label:'内容拒绝'},confidence:1,actions:[],source:'敏感词过滤'};
     const parts=splitProblems(raw);
     if(parts.length>1){
       const chunks=[]; let conf=1;
       for(const p of parts){ const one=await this._single(p,detectIntent(p)); chunks.push(`### ${chunks.length+1}. ${p}\n${one.text}`); conf=Math.min(conf,one.confidence||.5); }
-      return {html:md(chunks.join('\n\n')), rawText:chunks.join('\n\n'), intent:{...intent,label:'多问题拆解'}, confidence:conf, actions:[]};
+      return {html:md(chunks.join('\n\n')), rawText:chunks.join('\n\n'), intent:{...intent,label:'多问题拆解'}, confidence:conf, actions:[],source:'本地分题处理'};
     }
     const out=await this._single(resolved,intent);
     return {html:md(out.text),rawText:out.text,intent,confidence:out.confidence||intent.confidence,actions:out.actions||[],source:out.source||'本地推理'};

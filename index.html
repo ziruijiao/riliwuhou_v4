@@ -3,9 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="color-scheme" content="light dark" />
   <meta name="theme-color" content="#f6f4ef" />
-  <meta name="description" content="超级日历午后 V4：纯前端、本地优先的智能问答助手。" />
-  <title>超级日历午后 V4</title>
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'self'; object-src 'none'; frame-src 'none'; form-action 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; font-src 'self' data:; connect-src 'self' https:; manifest-src 'self'; worker-src 'self'" />
+  <meta name="description" content="日历午后 V4.1 Plus：更安全的本地计算、知识问答与对话管理。" />
+  <title>超级日历午后 V4.1 Plus</title>
   <link rel="icon" href="./assets/logo.png" type="image/png" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./styles.css" />
@@ -17,7 +20,7 @@
         <img class="brand-mark" src="./assets/logo.png" alt="超级日历午后图标" />
         <div>
           <div class="brand-title">日历午后++</div>
-          <div class="brand-sub">V4 · Local Intelligence</div>
+          <div class="brand-sub">V4.1 Plus · 本地优先</div>
         </div>
       </div>
 
@@ -33,10 +36,15 @@
 
       <section class="rail-block archive-block">
         <div class="block-head">
-          <div class="block-title">本机对话</div>
-          <button class="glyph-btn is-compact" id="clearHistoryBtn" title="清空历史" aria-label="清空历史">⌫</button>
+          <div class="block-title">本地对话</div>
+          <button class="glyph-btn is-compact" id="clearHistoryBtn" type="button" title="清空归档" aria-label="清空归档">⌫</button>
         </div>
         <div class="archive-list" id="historyList"></div>
+        <div class="archive-tools">
+          <button type="button" id="exportBtn" title="导出全部本地对话">导出备份</button>
+          <button type="button" id="importBtn" title="从 JSON 备份恢复">导入备份</button>
+          <input type="file" id="importFile" accept=".json,application/json" hidden />
+        </div>
       </section>
 
       <div class="rail-foot">
@@ -44,37 +52,34 @@
           <span>◐</span>
           <span>切换主题</span>
         </button>
-        <div class="privacy-hint">纯前端运行 · 对话默认仅保存在当前浏览器</div>
+        <button class="pref-row" id="aiConfigBtn" type="button"><span>云端 AI 设置</span></button>
+        <div class="privacy-hint">本地对话保存在此浏览器 · 可导出备份</div>
       </div>
     </aside>
 
     <main class="main-shell">
       <header class="top-rail">
         <div class="top-left">
-          <button class="glyph-btn phone-only" id="menuBtn" aria-label="打开分类菜单">☰</button>
+          <button class="glyph-btn phone-only" id="menuBtn" type="button" aria-label="打开菜单" aria-expanded="false" aria-controls="sidebar">☰</button>
           <div>
-            <div class="page-heading">超级日历午后 <span class="heading-accent">V4</span></div>
-            <div class="author-note">作者：焦梓睿&工具大全· 本地智能增强版</div>
+            <div class="page-heading">超级日历午后 <span class="heading-accent">V4.1 Plus</span></div>
+            <div class="author-note">本地计算 · 知识检索 · 对话记录</div>
           </div>
-        </div>
-        <div class="status-chip" title="无需 Key，本地规则与知识引擎已加载">
-          <span class="status-led"></span>
-          <span id="statusText">已就绪</span>
         </div>
       </header>
 
       <section class="stream-scroll" id="chatScroll" aria-live="polite">
         <div class="stream-inner" id="chatContent">
           <section class="splash" id="hero">
-            <div class="splash-tag">智能的检索助手· 无需api key</div>
+            <div class="splash-tag">你的本地智能工具箱 · 无需登录</div>
             <h1>把问题丢过来，<br /><span>我先在本地认真想。</span></h1>
-            <p>数学、编程、知识问答、学习规划与生活计算都可直接提问。遇到超出本地知识范围的内容，会明确告诉你，并提供国内可用的检索入口。</p>
+            <p>支持数学计算、编程知识和学习规划。本地知识有限，遇到不确定的问题会明确说明，你也可以自行选择联网检索或配置云端 AI。</p>
             <div class="starter-grid" id="quickGrid"></div>
           </section>
           <div class="thread" id="messages"></div>
           <div class="thinking-wrap" id="typingWrap" hidden>
             <div class="portrait portrait-ai"><img src="./assets/logo.png" alt="" /></div>
-            <div class="thinking-bubble"><i></i><i></i><i></i><span>正在分析问题</span></div>
+            <div class="thinking-bubble"><i></i><i></i><i></i><span>正在处理</span></div>
           </div>
         </div>
       </section>
@@ -82,18 +87,18 @@
       <footer class="editor-wrap" id="composerWrap">
         <div class="editor-card">
           <div class="editor-tools">
-            <button class="tool-pill" id="modeBtn" type="button" title="自动识别问题类型">✦ 自动识别</button>
-            <button class="tool-pill" id="searchBtn" type="button" title="将当前输入用百度检索">⌕ 联网检索</button>
-            <button class="tool-pill is-ai" id="aiCallBtn" type="button" title="调用云端 AI（每个 IP 每天 1 次）">✦ 调用 AI</button>
+            <button class="tool-pill" id="checkBtn" type="button" title="使用本地词库检查输入，仅供参考">◇ 词库检查</button>
+            <button class="tool-pill" id="searchBtn" type="button" title="在新标签页搜索当前输入">⌕ 网页检索</button>
+            <button class="tool-pill is-ai" id="aiCallBtn" type="button" title="配置自己的接口后调用云端 AI">✦ 云端 AI</button>
           </div>
           <div class="editor-row">
-            <textarea id="promptInput" rows="1" maxlength="8000" placeholder="输入数学题、编程问题、知识问答…  Enter 发送，Shift+Enter 换行"></textarea>
+            <textarea id="promptInput" rows="1" maxlength="8000" placeholder="输入问题… Enter 发送，Shift+Enter 换行" aria-label="输入你的问题"></textarea>
             <button class="submit-btn" id="sendBtn" type="button" aria-label="发送消息" disabled>
               <span>↑</span>
             </button>
           </div>
           <div class="editor-meta">
-            <span id="editorHint">本地优先 · 无匹配时不会编造答案</span>
+            <span id="editorHint">本地优先 · 回答可能不完整，请自行核验</span>
             <span id="charCount">0 / 8000</span>
           </div>
         </div>
@@ -101,6 +106,18 @@
     </main>
 
     <div class="rail-backdrop" id="sidebarBackdrop" hidden></div>
+    <dialog class="settings-dialog" id="aiDialog" aria-labelledby="aiDialogTitle">
+      <form method="dialog" id="aiSettingsForm">
+        <div class="dialog-heading"><h2 id="aiDialogTitle">配置云端 AI</h2><button class="glyph-btn" type="button" id="closeAiDialog" aria-label="关闭">×</button></div>
+        <p class="settings-description">可链接支持OpenAI Chat Completions格式的服务。如果三项留空则使用默认配置。</p>
+        <label class="settings-field">接口地址<input id="aiEndpoint" type="text" placeholder="请填写接口地址" autocomplete="off" spellcheck="false" /></label>
+        <label class="settings-field">模型名称<input id="aiModel" placeholder="请填写模型名称" autocomplete="off" /></label>
+        <label class="settings-field">API Key<input id="aiKey" type="password" placeholder="请填写API Key" autocomplete="new-password" /></label>
+        <label class="cloud-context-option"><input id="aiIncludeContext" type="checkbox" /> 一并发送最多 8 条近期对话（默认关闭，仅当前页面有效）</label>
+        <p class="settings-warning">注意：这是浏览器直连模式，提供商必须允许跨域请求；密钥会发送给你填写的接口提供商。生产环境建议使用可信的服务端代理。</p>
+        <div class="settings-actions"><button type="button" class="dialog-secondary" id="cancelAiDialog">取消</button><button class="dialog-primary" type="submit">保存本次配置</button></div>
+      </form>
+    </dialog>
   </div>
 
   <noscript>此应用需要启用 JavaScript 才能使用。</noscript>

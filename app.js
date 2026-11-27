@@ -1,242 +1,491 @@
 import { LocalAI, detectIntent, searchActions, md } from './js/ai-engine.js';
 import { CATEGORIES, QUICK_PROMPTS } from './js/knowledge-base.js';
-import { jzrDecrypt, JZR_KEY } from './js/jzw-crypto.js';
- //请不要篡改源代码哦 
-const DEBUG_MODE = false;
-const DEBUG_SLOW_MS = 3000;
-const $ = s => document.querySelector(s);
-const els = {
-  sidebar:$('#sidebar'), backdrop:$('#sidebarBackdrop'), menu:$('#menuBtn'), categoryList:$('#categoryList'), quickGrid:$('#quickGrid'),
-  input:$('#promptInput'), send:$('#sendBtn'), chat:$('#chatScroll'), messages:$('#messages'), hero:$('#hero'), typing:$('#typingWrap'),
-  count:$('#charCount'), hint:$('#editorHint'), status:$('#statusText'), newChat:$('#newChatBtn'), history:$('#historyList'), clearHistory:$('#clearHistoryBtn'),
-  theme:$('#themeBtn'), search:$('#searchBtn'), aiCall:$('#aiCallBtn')
-};
-const ai = new LocalAI();
-const STORE='calendar-afternoon-v4';
-const AI_KEY_URL='https://v4.riliwuhou.de5.net/txt.txt'; 
-const AI_API_URL='https://ai.zdzltop.com/v1/chat/completions';
-const AI_MODEL='zdzl-chat';                              // zdzl-chat 普通 / zdzl-reasoner 深度思考
-const AI_CONFIRM_MSG='每个ip每天只能调用1次，在设置里接入api后可以自行管理，你确定要调用吗？';
-const AI_DAILY_KEY='calendar-afternoon-ai-daily';
-const AI_DAY_MS=24*60*60*1000;
-const AI_EPOCH_TIME='1970-01-01T00:00:00.000Z';
-const AI_KEY_CACHE_KEY='calendar-afternoon-ai-key';
-const AI_KEY_CACHE_MS=10*60*1000;
-const IDENTITY_ANSWER='我是日历午后助手';
-let state={messages:[], threads:[], theme:'light', threadId:crypto.randomUUID?.()||String(Date.now())};
+import { checkSensitiveText } from './js/sensitive-filter.js';
+import { safeHttpsURL, validateCloudEndpoint, readLimitedJson } from './js/security.js';
+import { jzrDecrypt, jzrEncrypt, JZR_KEY } from './jzw-crypto.js';
 
-function load(){
-  try { state={...state,...JSON.parse(localStorage.getItem(STORE)||'{}')}; } catch{}
-  document.documentElement.dataset.scheme=state.theme||'light';
+const $ = selector => document.querySelector(selector);
+const els = {
+  sidebar: $('#sidebar'), backdrop: $('#sidebarBackdrop'), menu: $('#menuBtn'),
+  categoryList: $('#categoryList'), quickGrid: $('#quickGrid'), input: $('#promptInput'), send: $('#sendBtn'),
+  chat: $('#chatScroll'), messages: $('#messages'), hero: $('#hero'), typing: $('#typingWrap'),
+  count: $('#charCount'), hint: $('#editorHint'), newChat: $('#newChatBtn'),
+  history: $('#historyList'), clearHistory: $('#clearHistoryBtn'), theme: $('#themeBtn'),
+  search: $('#searchBtn'), aiCall: $('#aiCallBtn'), check: $('#checkBtn'),
+  exportBtn: $('#exportBtn'), importBtn: $('#importBtn'), importFile: $('#importFile'),
+  aiConfigBtn: $('#aiConfigBtn'), aiDialog: $('#aiDialog'), aiForm: $('#aiSettingsForm'),
+  aiEndpoint: $('#aiEndpoint'), aiModel: $('#aiModel'), aiKey: $('#aiKey'),
+  aiContext: $('#aiIncludeContext')
+};
+const STORE = 'calendar-afternoon-v4'; // 兼容原版对话记录
+const AI_CONFIG_STORE = 'calendar-afternoon-ai-config';
+const DEFAULT_AI_ENDPOINT = 'https://ai.zdzltop.com/v1';
+const DEFAULT_AI_MODEL = 'zdzl-chat';
+const DEFAULT_AI_KEY_URL = '/txt.txt';
+const MAX_MESSAGES = 80;
+const MAX_THREADS = 30;
+const ai = new LocalAI();
+let state = {messages: [], threads: [], theme: 'light', threadId: uid()};
+let busy = false;
+let requestNumber = 0;
+let cloudController = null;
+let cloudConfig = {endpoint:DEFAULT_AI_ENDPOINT, model:DEFAULT_AI_MODEL, key:''};
+let customCloudConfig = null;
+let configStorageError = null;
+let defaultKeyPromise = null;
+
+function getCloudEndpoint(endpoint) {
+  const value = String(endpoint || '').trim().replace(/\/+$/, '');
+  if (!value) return '';
+  return /\/chat\/completions$/.test(value) ? value : `${value}/chat/completions`;
+}
+
+function validateCloudConfig(config) {
+  if (!config || typeof config !== 'object' ||
+      typeof config.endpoint !== 'string' || typeof config.model !== 'string' ||
+      typeof config.key !== 'string' || config.endpoint.length > 2000 ||
+      config.model.length > 200 || config.key.length > 2000) {
+    throw new Error('浏览器中保存的云端 AI 配置格式无效');
+  }
+  const endpoint = config.endpoint.trim() || DEFAULT_AI_ENDPOINT;
+  const model = config.model.trim() || DEFAULT_AI_MODEL;
+  validateCloudEndpoint(getCloudEndpoint(endpoint));
+  return {endpoint, model, key:config.key.trim()};
+}
+
+function loadCustomCloudConfig() {
+  try {
+    const stored = localStorage.getItem(AI_CONFIG_STORE);
+    if (!stored) return;
+    customCloudConfig = validateCloudConfig(jzrDecrypt(stored, JZR_KEY));
+    cloudConfig = customCloudConfig;
+  } catch (error) {
+    configStorageError = error;
+    console.warn('无法读取已保存的云端 AI 配置；不会改用默认密钥。', error);
+  }
+}
+
+function extractApiKey(value) {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return '';
+    try { return extractApiKey(JSON.parse(text)); } catch {}
+    const match = text.match(/(?:api[_-]?key|key|token|apikey)\s*[:=]\s*"?([A-Za-z0-9_\-\.]+)/i) ||
+      text.match(/Bearer\s+([A-Za-z0-9_\-\.]+)/i);
+    if (match) return match[1];
+    return text.split(/\r?\n/).map(line => line.trim())
+      .find(line => line && !line.startsWith('#') && !line.startsWith('//')) || '';
+  }
+  if (value && typeof value === 'object') {
+    const key = value.api_key || value.apikey || value.key || value.token || value.apiKey || value.api;
+    return typeof key === 'string' ? key.trim() : '';
+  }
+  return '';
+}
+
+async function loadDefaultModelKey() {
+  try {
+    const response = await fetch(DEFAULT_AI_KEY_URL, {
+      cache:'no-store', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer'
+    });
+    if (!response.ok) throw new Error(`读取默认 AI 配置失败（HTTP ${response.status}）`);
+    const text = (await response.text()).trim();
+    if (!text) throw new Error('默认 AI 配置为空');
+    let decoded = text;
+    if (text.startsWith('JZR1:')) decoded = jzrDecrypt(text, JZR_KEY);
+    const key = extractApiKey(decoded);
+    if (!key) throw new Error('默认 AI 配置中没有可用的 API Key');
+    cloudConfig = {...cloudConfig, key};
+  } catch (error) {
+    console.warn('默认模型 API Key 加载失败', error);
+    throw error;
+  }
+}
+
+function uid() {return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;}
+function esc(value = '') {return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function currentTime() {return new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit'}).format(new Date());}
+function cleanMessage(m) {
+  if (!m || typeof m !== 'object') return null;
+  const role = m.role === 'user' ? 'user' : m.role === 'assistant' ? 'assistant' : null;
+  if (!role) return null;
+  const raw = typeof m.raw === 'string' ? m.raw : typeof m.text === 'string' ? m.text :
+    m.html ? '旧版回复未保存文本，无法安全还原。' : '';
+  return {id: typeof m.id === 'string' && m.id.length < 100 ? m.id : uid(), role,
+    // 旧版 HTML 和非字符串内容绝不作为可执行标记使用。
+    raw: raw.slice(0, 15000),
+    at: typeof m.at === 'string' ? m.at.slice(0, 32) : '',
+    intent: {label: typeof m.intent?.label === 'string' ? m.intent.label.slice(0, 30) : '本地回答'},
+    source: typeof m.source === 'string' ? m.source.slice(0, 40) : '本地引擎',
+    actions: Array.isArray(m.actions) ? m.actions.slice(0, 4).flatMap(a => {
+      const url = safeHttpsURL(a?.url);
+      return url ? [{url, label: typeof a.label === 'string' ? a.label.slice(0, 32) : '相关链接'}] : [];
+    }) : []};
+}
+function cleanMessages(messages) {
+  const ids = new Set();
+  return (Array.isArray(messages) ? messages : []).slice(-MAX_MESSAGES).map(cleanMessage).filter(Boolean).map(m => {
+    if (ids.has(m.id)) m.id = uid();
+    ids.add(m.id);
+    return m;
+  });
+}
+function cleanThread(t) {
+  if (!t || typeof t !== 'object') return null;
+  const messages = cleanMessages(t.messages).slice(-40);
+  if (!messages.length) return null;
+  return {id: typeof t.id === 'string' && t.id.length < 100 ? t.id : uid(),
+    title: (typeof t.title === 'string' ? t.title : messages.find(m => m.role === 'user')?.raw || '未命名对话').slice(0, 50),
+    at: Number.isSafeInteger(t.at) && t.at > 0 ? t.at : Date.now(), messages};
+}
+function uniqueThreads(threads) {
+  const seen = new Set();
+  return threads.map(t => {
+    if (seen.has(t.id)) t.id = uid();
+    seen.add(t.id);
+    return t;
+  });
+}
+function load() {
+  try {
+    const data = JSON.parse(localStorage.getItem(STORE) || '{}');
+    if (data && typeof data === 'object') {
+      state.messages = cleanMessages(data.messages);
+      state.threads = uniqueThreads((Array.isArray(data.threads) ? data.threads : []).slice(-MAX_THREADS).map(cleanThread).filter(Boolean));
+      state.theme = data.theme === 'dark' ? 'dark' : 'light';
+      state.threadId = typeof data.threadId === 'string' && data.threadId.length < 100 ? data.threadId : uid();
+    }
+  } catch (error) { console.warn('无法读取本机对话，已采用空对话。', error); }
+  document.documentElement.dataset.scheme = state.theme;
   ai.setMemory(state.messages);
 }
-function save(){ localStorage.setItem(STORE,JSON.stringify(state)); }
-function time(){ return new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit'}).format(new Date()); }
-function uid(){ return crypto.randomUUID?.()||`${Date.now()}-${Math.random()}`; }
-function esc(s=''){ return String(s).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
-function stripEmoji(value=''){
-  return String(value)
-    .replace(/(?:\p{Regional_Indicator}{2}|\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\p{Emoji_Modifier})?)*)|(?:[#*0-9]\uFE0F?\u20E3)/gu,'')
-    .replace(/[\uFE0E\uFE0F\u200D\u20E3]|\p{Emoji_Modifier}|\p{Regional_Indicator}/gu,'');
+function save() {
+  try { localStorage.setItem(STORE, JSON.stringify(state)); }
+  catch (error) {console.warn('存储失败，可尝试导出对话后清理浏览器空间。', error); els.hint.textContent = '本地空间不足，请先导出备份';}
 }
-
-function renderCategories(){
-  els.categoryList.innerHTML=CATEGORIES.map((c,i)=>`<button class="topic-btn${i===0?' is-active':''}" type="button" data-prompt="${esc(c.prompt)}"><span class="topic-icon">${c.icon}</span><span><div class="topic-name">${c.name}</div><div class="topic-note">${c.desc}</div></span></button>`).join('');
+function renderCategories() {
+  els.categoryList.innerHTML = CATEGORIES.map(c => `<button class="topic-btn" type="button" data-prompt="${esc(c.prompt)}"><span class="topic-icon">${esc(c.icon)}</span><span><span class="topic-name">${esc(c.name)}</span><span class="topic-note">${esc(c.desc)}</span></span></button>`).join('');
 }
-function renderQuick(){ els.quickGrid.innerHTML=QUICK_PROMPTS.map(x=>`<button class="starter-card" type="button" data-prompt="${esc(x.prompt)}"><div class="starter-title">${x.title}</div><div class="starter-text">${x.text}</div></button>`).join(''); }
-
-function renderHistory(){
-  if(!state.threads?.length){ els.history.innerHTML='<div class="archive-empty">还没有归档的对话</div>'; return; }
-  els.history.innerHTML=state.threads.slice(-7).reverse().map(t=>`<button class="archive-entry" type="button" data-thread="${t.id}">${esc(t.title||'未命名对话')}</button>`).join('');
+function renderQuick() {
+  els.quickGrid.innerHTML = QUICK_PROMPTS.map(item => `<button class="starter-card" type="button" data-prompt="${esc(item.prompt)}"><span class="starter-title">${esc(item.title)}</span><span class="starter-text">${esc(item.text)}</span></button>`).join('');
 }
-
-function renderMessages(){
-  els.hero.hidden=state.messages.length>0;
-  els.messages.innerHTML=state.messages.map(m=>messageHTML(m)).join('');
-  bindCodeCopies();
+function renderHistory() {
+  if (!state.threads.length) {els.history.innerHTML = '<div class="archive-empty">暂无归档对话</div>'; return;}
+  els.history.innerHTML = state.threads.slice().reverse().map(t => `<div class="archive-item"><button class="archive-entry${t.id === state.threadId ? ' is-current' : ''}" type="button" data-thread="${esc(t.id)}" title="${esc(t.title)}">${esc(t.title)}</button><button class="archive-delete" type="button" data-delete="${esc(t.id)}" aria-label="删除对话：${esc(t.title)}" title="删除归档">×</button></div>`).join('');
+}
+function safeActions(actions) {
+  return actions.map(a => `<a class="reply-link" href="${esc(a.url)}" target="_blank" rel="noopener noreferrer">${esc(a.label)} ↗</a>`).join('');
+}
+function messageHTML(message) {
+  const user = message.role === 'user';
+  const body = user ? `<p>${esc(message.raw).replace(/\n/g, '<br>')}</p>` : md(message.raw);
+  const meta = user ? `<span>你</span><span>${esc(message.at)}</span>` : `<span>日历午后</span><span class="intent-chip">${esc(message.intent.label)}</span><span>${esc(message.source)}</span><span>${esc(message.at)}</span>`;
+  const actions = !user && message.actions.length ? `<div class="reply-actions">${safeActions(message.actions)}</div>` : '';
+  const copy = !user && message.raw ? `<button type="button" class="reply-copy" data-copy="${esc(message.id)}" aria-label="复制这条回复">复制回复</button>` : '';
+  return `<article class="msg-row ${user ? 'is-user' : 'is-ai'}"><div class="portrait ${user ? 'portrait-user' : 'portrait-ai'}">${user ? '你' : '<img src="./assets/logo.png" alt="" />'}</div><div class="msg-card"><div class="msg-meta">${meta}</div><div class="msg-body">${body}</div>${actions}${copy}</div></article>`;
+}
+function renderMessages() {
+  els.hero.hidden = state.messages.length > 0;
+  els.messages.innerHTML = state.messages.map(messageHTML).join('');
   scrollBottom(false);
 }
-function messageHTML(m){
-  const user=m.role==='user';
-  const body=user?`<p>${esc(m.raw).replace(/\n/g,'<br>')}</p>`:(m.raw?md(m.raw):m.html);
-  const meta=user?`<span>你</span><span>${m.at}</span>`:`<span>超级日历午后</span><span class="intent-chip">${esc(m.intent?.label||'本地回答')}</span><span>${esc(m.source||'本地推理')}</span><span>${m.at}</span>`;
-  const actions=!user&&m.actions?.length?`<div class="reply-actions">${m.actions.map(a=>`<a class="reply-link" href="${esc(a.url)}" target="_blank" rel="noreferrer">${esc(a.label)} ↗</a>`).join('')}</div>`:'';
-  return `<article class="msg-row ${user?'is-user':'is-ai'}"><div class="portrait ${user?'portrait-user':'portrait-ai'}">${user?'你':`<img src="./assets/logo.png" alt="">`}</div><div class="msg-card"><div class="msg-meta">${meta}</div><div class="msg-body">${body}</div>${actions}</div></article>`;
+function scrollBottom(smooth = true) {
+  requestAnimationFrame(() => els.chat.scrollTo({top: els.chat.scrollHeight, behavior: smooth ? 'smooth' : 'auto'}));
 }
-function bindCodeCopies(){
-  document.querySelectorAll('.snippet-copy').forEach(btn=>btn.onclick=async()=>{ const code=btn.closest('.snippet-block').querySelector('code').innerText; try{await navigator.clipboard.writeText(code);btn.textContent='已复制';setTimeout(()=>btn.textContent='复制',1300);}catch{btn.textContent='复制失败';} });
+function autoResize() {
+  els.input.style.height = 'auto';
+  els.input.style.height = Math.min(els.input.scrollHeight, 180) + 'px';
+  const n = els.input.value.length;
+  els.count.textContent = `${n} / 8000`;
+  els.send.disabled = busy || !els.input.value.trim();
+  if (!busy) els.hint.textContent = n ? `已识别：${detectIntent(els.input.value).label} · 本地优先` : '本地优先 · 回答可能不完整，请自行核验';
 }
-
-function autoResize(){
-  els.input.style.height='auto'; els.input.style.height=Math.min(els.input.scrollHeight,180)+'px';
-  const n=els.input.value.length; els.count.textContent=`${n} / 8000`; els.send.disabled=!els.input.value.trim();
-  const it=detectIntent(els.input.value||''); els.hint.textContent=els.input.value.trim()?`正在判断：${it.label} · 本地优先`:'本地优先 · 无匹配时不会编造答案';
+function setBusy(flag) {
+  busy = flag;
+  els.typing.hidden = !flag;
+  els.send.disabled = flag || !els.input.value.trim();
+  els.aiCall.disabled = flag;
+  els.check.disabled = flag;
+  els.search.disabled = flag;
 }
-function scrollBottom(smooth=true){ requestAnimationFrame(()=>els.chat.scrollTo({top:els.chat.scrollHeight,behavior:smooth?'smooth':'auto'})); }
-function openSearch(query){
-  const q=String(query||'').trim();
-  if(!q){ els.input.focus(); return; }
-  els.input.value=q;
+function archiveCurrent() {
+  if (!state.messages.length) return;
+  const first = state.messages.find(m => m.role === 'user')?.raw || '未命名对话';
+  const thread = {id: state.threadId, title: first.slice(0, 36), messages: state.messages.slice(-40), at: Date.now()};
+  state.threads = state.threads.filter(t => t.id !== thread.id);
+  state.threads.push(thread);
+  state.threads = state.threads.slice(-MAX_THREADS);
+}
+function cancelPending() {
+  requestNumber++;
+  cloudController?.abort();
+  cloudController = null;
+  setBusy(false);
+}
+function newChat() {
+  cancelPending();
+  archiveCurrent();
+  state.messages = [];
+  state.threadId = uid();
+  ai.setMemory([]);
+  els.input.value = '';
   autoResize();
-  els.status.textContent=`检索关键词：${q}`;
-  const target=searchActions(q).find(action=>action.url);
-  if(!target){ els.status.textContent='已就绪'; return; }
-  window.location.assign(target.url);
+  save(); renderMessages(); renderHistory(); closeSidebar(); els.input.focus();
 }
-function archiveCurrent(){
-  if(!state.messages.length) return;
-  const first=state.messages.find(x=>x.role==='user')?.raw||'未命名对话';
-  const t={id:state.threadId,title:first.slice(0,28),messages:state.messages.slice(-40),at:Date.now()};
-  state.threads=(state.threads||[]).filter(x=>x.id!==t.id); state.threads.push(t); state.threads=state.threads.slice(-20);
+function loadThread(id) {
+  if (id === state.threadId) { closeSidebar(); return; }
+  cancelPending();
+  archiveCurrent();
+  const thread = state.threads.find(t => t.id === id);
+  if (!thread) return;
+  state.threadId = thread.id;
+  state.messages = cleanMessages(thread.messages);
+  ai.setMemory(state.messages);
+  save(); renderMessages(); renderHistory(); closeSidebar();
 }
-function newChat(){ archiveCurrent(); state.messages=[]; state.threadId=uid(); ai.setMemory([]); save(); renderMessages(); renderHistory(); els.input.focus(); closeSidebar(); }
-async function send(text=els.input.value){
-  const raw=stripEmoji(text).trim(); if(!raw) return;
-  if(DEBUG_MODE) debugger;
-  els.input.value=''; autoResize();
-  state.messages.push({id:uid(),role:'user',raw,at:time()}); save(); renderMessages(); scrollBottom();
-  els.typing.hidden=false; els.status.textContent='分析中'; scrollBottom(); els.send.disabled=true;
-  const started=performance.now();
-  let result;
+function appendAnswer(text, intent, source, actions = []) {
+  state.messages.push(cleanMessage({id: uid(), role:'assistant', raw: text, intent, source, actions, at: currentTime()}));
+  state.messages = state.messages.slice(-MAX_MESSAGES);
+  ai.setMemory(state.messages); save(); renderMessages(); renderHistory();
+}
+async function send(input = els.input.value) {
+  const raw = String(input).trim();
+  if (!raw || busy) return;
+  const request = ++requestNumber;
+  els.input.value = '';
+  state.messages.push(cleanMessage({id: uid(), role:'user', raw, at: currentTime()}));
+  state.messages = state.messages.slice(-MAX_MESSAGES);
+  ai.setMemory(state.messages.slice(0, -1));
+  save(); renderMessages(); autoResize(); setBusy(true); scrollBottom();
   try {
-    result=raw.includes('谁')
-      ? {html:md(IDENTITY_ANSWER),rawText:IDENTITY_ANSWER,intent:{id:'identity',label:'身份介绍'},confidence:1,actions:[],source:'本地回答'}
-      : await ai.answer(raw);
+    const result = await ai.answer(raw);
+    if (request !== requestNumber) return;
+    appendAnswer(result.rawText || '本地引擎没有返回内容。', result.intent || {label:'本地回答'}, result.source || '本地引擎', result.actions || []);
+  } catch (error) {
+    if (request !== requestNumber) return;
+    appendAnswer(`处理遇到问题：${error.message || String(error)}`, {label:'错误'}, '本地引擎');
+  } finally {
+    if (request === requestNumber) {setBusy(false); autoResize(); scrollBottom();}
   }
-  catch(err){ result={html:`<p>本地引擎遇到异常：${esc(err.message||String(err))}</p>`,intent:{label:'错误'},confidence:0,actions:[],source:'本地引擎'}; }
-  const elapsed=performance.now()-started;
-  if(DEBUG_MODE) debugger;
-  if(elapsed>DEBUG_SLOW_MS){
-    alert(`本次处理耗时 ${Math.round(elapsed)} 毫秒，时间可能不正常。`);
-  }
-  const wait=Math.max(180,420-elapsed); await new Promise(r=>setTimeout(r,wait));
-  els.typing.hidden=true; els.status.textContent='已就绪';
-  state.messages.push({id:uid(),role:'assistant',html:result.html,raw:result.rawText||'',intent:result.intent,confidence:result.confidence,actions:result.actions,source:result.source,at:time()});
-  ai.setMemory(state.messages); save(); renderMessages(); scrollBottom();
 }
-
-// —— 云端 AI 调用
-function extractApiKey(txt){
-  if(!txt) return '';
-  let s=String(txt).trim();
-  try{ const j=JSON.parse(s); const k=j.api_key||j.apikey||j.key||j.token||j.apiKey||j.api; if(k) return String(k).trim(); }catch(e){}
-  let m=s.match(/(?:api[_-]?key|key|token|apikey)\s*[:=]\s*"?([A-Za-z0-9_\-\.]+)"?/i);
-  if(m) return m[1];
-  m=s.match(/Bearer\s+([A-Za-z0-9_\-\.]+)/i);
-  if(m) return m[1];
-  const line=s.split(/\r?\n/).map(x=>x.trim()).find(x=>x && !x.startsWith('#') && !x.startsWith('//'));
-  return line||'';
+function openSearch() {
+  const q = els.input.value.trim();
+  if (!q) {els.input.focus(); return;}
+  const url = searchActions(q)[0]?.url;
+  if (url) window.open(url, '_blank', 'noopener,noreferrer');
 }
-function lastAiCallTime(){
-  const stored=localStorage.getItem(AI_DAILY_KEY);
-  if(stored===null){
-    localStorage.setItem(AI_DAILY_KEY,AI_EPOCH_TIME);
-    return 0;
-  }
-  const timestamp=Number(stored);
-  if(Number.isFinite(timestamp)) return timestamp;
-  const legacyTimestamp=Date.parse(stored);
-  if(Number.isFinite(legacyTimestamp)){
-    localStorage.setItem(AI_DAILY_KEY,new Date(legacyTimestamp).toISOString());
-    return legacyTimestamp;
-  }
-  localStorage.setItem(AI_DAILY_KEY,AI_EPOCH_TIME);
-  return 0;
+async function copyText(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+    const original = button.textContent;
+    button.textContent = '已复制';
+    window.setTimeout(() => {if (button.isConnected) button.textContent = original;}, 1300);
+  } catch {alert('复制失败，请手动选择文本');}
 }
-
-async function callAI(){
-  const raw=stripEmoji(els.input.value).trim();
-  if(!raw){ els.input.focus(); return; }
-  if(raw.includes('谁')){ await send(raw); return; }
-  if(!confirm(AI_CONFIRM_MSG)) return;
-  if(Date.now()-lastAiCallTime()<=AI_DAY_MS){
-    alert('这个浏览器今天已经调用过 1 次 AI 了，明天再来吧。');
+function exportBackup() {
+  archiveCurrent(); save();
+  const content = JSON.stringify({format:'calendar-afternoon-backup', version:1, exportedAt:new Date().toISOString(),
+    currentThreadId:state.threadId, theme:state.theme, threads:state.threads}, null, 2);
+  const url = URL.createObjectURL(new Blob([content], {type:'application/json;charset=utf-8'}));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `日历午后-对话备份-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.append(anchor); anchor.click(); anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+  renderHistory();
+}
+async function importBackup(file) {
+  if (!file) return;
+  if (file.size > 10 * 1024 * 1024) {alert('文件超过 10MB，请选择有效的对话备份。'); return;}
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.format !== 'calendar-afternoon-backup' || data.version !== 1 || !Array.isArray(data.threads)) throw new Error('不是兼容的日历午后备份格式');
+    const incoming = uniqueThreads(data.threads.slice(-MAX_THREADS).map(cleanThread).filter(Boolean));
+    if (!incoming.length) throw new Error('备份中没有有效的对话');
+    if (!confirm(`将从备份恢复 ${incoming.length} 条对话，覆盖当前本机对话记录。确定继续吗？`)) return;
+    cancelPending();
+    state.threads = incoming;
+    const selected = incoming.find(t => t.id === data.currentThreadId) || incoming.at(-1);
+    state.threadId = selected.id;
+    state.messages = cleanMessages(selected.messages);
+    state.theme = data.theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.scheme = state.theme;
+    ai.setMemory(state.messages);
+    els.input.value = '';
+    save(); renderMessages(); renderHistory(); autoResize(); closeSidebar();
+  } catch (error) {alert(`导入失败：${error.message || String(error)}`);}
+  finally {els.importFile.value = '';}
+}
+function showAiDialog() {
+  if (typeof els.aiDialog.showModal !== 'function') {alert('当前浏览器不支持配置对话框。'); return;}
+  els.aiEndpoint.value = customCloudConfig?.endpoint || '';
+  els.aiModel.value = customCloudConfig?.model || '';
+  els.aiKey.value = customCloudConfig?.key || '';
+  els.aiDialog.showModal();
+}
+async function configureAI() {
+  const endpoint = els.aiEndpoint.value.trim();
+  const model = els.aiModel.value.trim();
+  const key = els.aiKey.value.trim();
+  if (!endpoint && !model && !key) {
+    try {
+      localStorage.removeItem(AI_CONFIG_STORE);
+      customCloudConfig = null;
+      configStorageError = null;
+      cloudConfig = {endpoint:DEFAULT_AI_ENDPOINT, model:DEFAULT_AI_MODEL, key:''};
+    } catch (error) {
+      alert(`恢复默认配置失败：${error.message || String(error)}`);
+      return;
+    }
+    els.aiKey.value = '';
+    els.aiDialog.close();
     return;
   }
-  els.send.disabled=true; els.typing.hidden=false; els.status.textContent='云端 AI 思考中'; scrollBottom();
-  const started=performance.now();
-  let apiKey='';
-  try{ const c=JSON.parse(localStorage.getItem(AI_KEY_CACHE_KEY)||'null'); if(c&&c.key&&Date.now()-c.t<AI_KEY_CACHE_MS) apiKey=c.key; }catch(e){}
-  if(!apiKey) try{
-    const res=await fetch(AI_KEY_URL,{cache:'no-store'});
-    if(!res.ok) throw new Error('读取 API 配置失败（HTTP '+res.status+'）');
-    const text=await res.text();
-    let dec=null;
-    try{ dec=jzrDecrypt(text,JZR_KEY); }catch(e){
-      if(String(text).trim().startsWith('JZR1:')) throw new Error('API 配置解密失败：'+(e.message||String(e)));
-    }
-    if(dec){
-      apiKey=(typeof dec==='string')?dec:((dec&&(dec.api_key||dec.key||dec.token||dec.api))||'');
-    }else{
-      apiKey=extractApiKey(text);
-    }
-    if(!apiKey) throw new Error('解密后没有找到可用的 API Key');
-    localStorage.setItem(AI_KEY_CACHE_KEY,JSON.stringify({key:apiKey,t:Date.now()}));
-  }catch(err){
-    els.typing.hidden=true; els.send.disabled=false; els.status.textContent='已就绪';
-    alert('无法获取 AI 配置：'+(err.message||String(err)));
-    return;
-  }
-  let payload;
-  try{
-    const r=await fetch(AI_API_URL,{
-      method:'POST',
-      headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiKey},
-      body:JSON.stringify({model:AI_MODEL,messages:[{role:'user',content:raw}],stream:false,max_tokens:1000,temperature:0.7})
+  let config;
+  try {
+    config = validateCloudConfig({
+      endpoint:endpoint || DEFAULT_AI_ENDPOINT,
+      model:model || DEFAULT_AI_MODEL,
+      key
     });
-    const data=await r.json().catch(()=>null);
-    if(r.status===429){
-      payload={ok:false,message:'您所在的省流量池已用完，请明天再试，或在设置里接入自己的 API Key 后自行管理。'};
-    }else if(r.status!==200){
-      payload={ok:false,message:(data&&data.error&&data.error.message)||('AI 请求失败（HTTP '+r.status+'）')};
-    }else{
-      payload={ok:true,reply:((data&&data.choices&&data.choices[0]&&data.choices[0].message&&data.choices[0].message.content)||'').trim()};
-    }
-  }catch(err){
-    payload={ok:false,message:'调用 AI 失败：'+(err.message||String(err))};
-  }
-  const wait=Math.max(300,800-(performance.now()-started)); await new Promise(r=>setTimeout(r,wait));
-  els.typing.hidden=true; els.send.disabled=false; els.status.textContent='已就绪';
-  if(payload.ok!==true){
-    alert(payload.message||'调用失败，请稍后再试。');
+    localStorage.setItem(AI_CONFIG_STORE, jzrEncrypt(JSON.stringify(config), JZR_KEY));
+  } catch (error) {
+    alert(`保存云端 AI 配置失败：${error.message || String(error)}`);
     return;
   }
-  if(!payload.reply){
-    alert('AI 这次没有返回内容，请换个问题试试。');
-    return;
-  }
-  localStorage.setItem(AI_DAILY_KEY,Date.now());
-  els.input.value=''; autoResize();
-  state.messages.push({id:uid(),role:'user',raw,at:time()});
-  state.messages.push({id:uid(),role:'assistant',html:md(payload.reply),raw:payload.reply,intent:{id:'ai',label:'云端 AI'},confidence:1,actions:[],source:'云端 AI',at:time()});
-  ai.setMemory(state.messages); save(); renderMessages(); scrollBottom();
+  customCloudConfig = config;
+  configStorageError = null;
+  cloudConfig = config;
+  els.aiKey.value = '';
+  els.aiDialog.close();
 }
-
-function openSidebar(){ els.sidebar.classList.add('is-open'); els.backdrop.hidden=false; }
-function closeSidebar(){ els.sidebar.classList.remove('is-open'); els.backdrop.hidden=true; }
-
-els.input.addEventListener('input',autoResize);
-els.input.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send();} });
-document.addEventListener('keydown',e=>{
-  const key=e.key.toLowerCase();
-  const blockedShortcut=e.key==='F12' || (e.ctrlKey&&e.shiftKey&&['i','j','c'].includes(key)) || (e.ctrlKey&&key==='u');
-  if(blockedShortcut&&!DEBUG_MODE){
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    alert('请不要打开开发人员工具哦 就猜到你有在搞神秘的事情了 ——焦梓睿:)');
+async function callCloudAI() {
+  if (busy) return;
+  if (configStorageError) {
+    alert(`已保存的云端 AI 配置无法读取，请打开设置并重新保存或清空配置。详情：${configStorageError.message || String(configStorageError)}`);
+    return;
   }
-},true);
-document.addEventListener('contextmenu',e=>{ if(!DEBUG_MODE) e.preventDefault(); });
-els.send.addEventListener('click',()=>send());
-els.menu.addEventListener('click',openSidebar); els.backdrop.addEventListener('click',closeSidebar);
-els.newChat.addEventListener('click',newChat);
-els.clearHistory.addEventListener('click',()=>{ if(confirm('清空已归档的本机对话？当前对话不会删除。')){state.threads=[];save();renderHistory();} });
-els.theme.addEventListener('click',()=>{state.theme=state.theme==='dark'?'light':'dark';document.documentElement.dataset.scheme=state.theme;save();});
-els.search.addEventListener('click',()=>openSearch(els.input.value));
-els.aiCall.addEventListener('click',callAI);
-document.addEventListener('click',e=>{ const p=e.target.closest('[data-prompt]'); if(p){els.input.value=p.dataset.prompt;autoResize();els.input.focus(); if(innerWidth<=900) closeSidebar();} const h=e.target.closest('[data-thread]'); if(h){ archiveCurrent(); const t=state.threads.find(x=>x.id===h.dataset.thread); if(t){state.threadId=t.id;state.messages=t.messages||[];ai.setMemory(state.messages);save();renderMessages();closeSidebar();} } });
-window.addEventListener('resize',()=>{ if(innerWidth>900) closeSidebar(); });
-if(window.visualViewport){ window.visualViewport.addEventListener('resize',()=>scrollBottom(false)); }
+  const raw = els.input.value.trim();
+  if (!raw) {els.input.focus(); return;}
+  if (!customCloudConfig) {
+    defaultKeyPromise ||= loadDefaultModelKey();
+    try { await defaultKeyPromise; }
+    catch (error) {
+      alert(`无法载入旧版默认 AI 配置：${error.message || String(error)}`);
+      return;
+    }
+  }
+  const activeConfig = customCloudConfig || cloudConfig;
+  const request = ++requestNumber;
+  const controller = new AbortController();
+  cloudController = controller;
+  setBusy(true); scrollBottom();
+  const timeout = window.setTimeout(() => controller.abort(), 30000);
+  try {
+    const conversation = els.aiContext.checked ? state.messages.filter(m =>
+      (m.role === 'user' || m.role === 'assistant') && m.raw)
+      .slice(-8).map(m => ({role:m.role, content:m.raw.slice(0, 6000)})) : [];
+    conversation.push({role:'user', content:raw});
+    const response = await fetch(getCloudEndpoint(activeConfig.endpoint), {
+      method:'POST', signal:controller.signal, cache:'no-store', credentials:'omit',
+      redirect:'error', referrerPolicy:'no-referrer',
+      headers:activeConfig.key
+        ? {'Content-Type':'application/json', Authorization:`Bearer ${activeConfig.key}`}
+        : {'Content-Type':'application/json'},
+      body: JSON.stringify({model:activeConfig.model, messages:conversation, stream:false, max_tokens:1200})
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}，请检查接口地址、模型、余额和跨域设置`);
+    const data = await readLimitedJson(response);
+    const reply = data?.choices?.[0]?.message?.content;
+    if (typeof reply !== 'string' || !reply.trim()) throw new Error('接口没有返回可用的文字内容');
+    if (request !== requestNumber) return;
+    state.messages.push(cleanMessage({id:uid(), role:'user', raw, at:currentTime()}));
+    els.input.value = '';
+    appendAnswer(reply.slice(0, 15000), {label:'云端 AI'}, '自定义云端接口');
+  } catch (error) {
+    if (request !== requestNumber) return;
+    const message = error.name === 'AbortError' ? '请求已取消或超过 30 秒' : error.message || String(error);
+    alert(`云端 AI 调用失败：${message}。当前输入已保留。`);
+  } finally {
+    window.clearTimeout(timeout);
+    if (cloudController === controller) cloudController = null;
+    if (request === requestNumber) {setBusy(false); autoResize(); scrollBottom();}
+  }
+}
+async function checkInput() {
+  const raw = els.input.value.trim();
+  if (!raw || busy) {els.input.focus(); return;}
+  const request = ++requestNumber;
+  setBusy(true);
+  try {
+    const result = await checkSensitiveText(raw);
+    if (request !== requestNumber) return;
+    const report = result.matches.length ? `词库命中 ${result.matches.length} 项：${result.matches.join('、')}。` : '词库中未发现匹配项。';
+    appendAnswer(`**本地词库检查**\n${report}\n\n此检查仅为关键词匹配，可能误报或漏报，不代表法律或平台审核结论。`, {label:'词库检查'}, '本地词库');
+  } catch (error) {
+    if (request === requestNumber) alert(`词库检查失败：${error.message || String(error)}`);
+  } finally {
+    if (request === requestNumber) {setBusy(false); autoResize();}
+  }
+}
+function openSidebar() {els.sidebar.classList.add('is-open'); els.backdrop.hidden = false; els.menu.setAttribute('aria-expanded', 'true');}
+function closeSidebar() {els.sidebar.classList.remove('is-open'); els.backdrop.hidden = true; els.menu.setAttribute('aria-expanded', 'false');}
 
-load(); renderCategories(); renderQuick(); renderHistory(); renderMessages(); autoResize();
-if('serviceWorker' in navigator && location.protocol!=='file:') navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(reg=>reg.update()).catch(()=>{});
+els.input.addEventListener('input', autoResize);
+els.input.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !event.repeat) {event.preventDefault(); send();}
+});
+els.send.addEventListener('click', () => send());
+els.menu.addEventListener('click', () => els.sidebar.classList.contains('is-open') ? closeSidebar() : openSidebar());
+els.backdrop.addEventListener('click', closeSidebar);
+els.newChat.addEventListener('click', newChat);
+els.clearHistory.addEventListener('click', () => {
+  if (state.threads.length && confirm('清空所有归档对话？当前打开的对话会保留。')) {state.threads=[];save();renderHistory();}
+});
+els.theme.addEventListener('click', () => {
+  state.theme = state.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.scheme = state.theme; save();
+});
+els.search.addEventListener('click', openSearch);
+els.aiCall.addEventListener('click', callCloudAI);
+els.aiConfigBtn.addEventListener('click', showAiDialog);
+els.aiForm.addEventListener('submit', event => {event.preventDefault(); configureAI();});
+$('#closeAiDialog').addEventListener('click', () => els.aiDialog.close());
+$('#cancelAiDialog').addEventListener('click', () => els.aiDialog.close());
+els.check.addEventListener('click', checkInput);
+els.exportBtn.addEventListener('click', exportBackup);
+els.importBtn.addEventListener('click', () => els.importFile.click());
+els.importFile.addEventListener('change', () => importBackup(els.importFile.files?.[0]));
+document.addEventListener('click', event => {
+  const target = event.target;
+  const starter = target.closest('[data-prompt]');
+  if (starter) {els.input.value = starter.dataset.prompt; autoResize(); els.input.focus(); if (innerWidth <= 900) closeSidebar(); return;}
+  const deletion = target.closest('[data-delete]');
+  if (deletion) {
+    const id = deletion.dataset.delete;
+    if (confirm('删除这条已归档的对话？')) {
+      state.threads = state.threads.filter(t => t.id !== id);
+      if (id === state.threadId) {cancelPending();state.messages=[];state.threadId=uid();ai.setMemory([]);renderMessages();}
+      save(); renderHistory();
+    }
+    return;
+  }
+  const thread = target.closest('[data-thread]');
+  if (thread) {loadThread(thread.dataset.thread);return;}
+  const copy = target.closest('[data-copy]');
+  if (copy) {const message = state.messages.find(m => m.id === copy.dataset.copy); if (message) copyText(message.raw, copy); return;}
+  const code = target.closest('.snippet-copy');
+  if (code) {const block = code.closest('.snippet-block'); if (block) copyText(block.querySelector('code')?.textContent || '', code);}
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && els.sidebar.classList.contains('is-open')) closeSidebar();
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {event.preventDefault();els.input.focus();}
+});
+window.addEventListener('resize', () => {if (innerWidth > 900) closeSidebar();});
+window.visualViewport?.addEventListener('resize', () => scrollBottom(false));
+
+loadCustomCloudConfig();
+load();renderCategories();renderQuick();renderHistory();renderMessages();autoResize();
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('./sw.js', {updateViaCache:'none'}).catch(error => console.warn('离线缓存暂不可用', error));
+}
