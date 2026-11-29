@@ -84,22 +84,28 @@ function extractApiKey(value) {
 }
 
 async function loadDefaultModelKey() {
-  try {
-    const response = await fetch(DEFAULT_AI_KEY_URL, {
-      cache:'no-store', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer'
+  const response = await fetch(DEFAULT_AI_KEY_URL, {
+    cache:'no-store', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer'
+  });
+  if (!response.ok) throw new Error(`读取默认 AI 配置失败（HTTP ${response.status}）`);
+  const text = (await response.text()).trim();
+  if (!text) throw new Error('默认 AI 配置为空');
+  let decoded = text;
+  if (text.startsWith('JZR1:')) decoded = jzrDecrypt(text, JZR_KEY);
+  const key = extractApiKey(decoded);
+  if (!key) throw new Error('默认 AI 配置中没有可用的 API Key');
+  return key;
+}
+
+function getDefaultModelKey() {
+  if (!defaultKeyPromise) {
+    defaultKeyPromise = loadDefaultModelKey().catch(error => {
+      defaultKeyPromise = null;
+      console.warn('默认模型 API Key 加载失败', error);
+      throw error;
     });
-    if (!response.ok) throw new Error(`读取默认 AI 配置失败（HTTP ${response.status}）`);
-    const text = (await response.text()).trim();
-    if (!text) throw new Error('默认 AI 配置为空');
-    let decoded = text;
-    if (text.startsWith('JZR1:')) decoded = jzrDecrypt(text, JZR_KEY);
-    const key = extractApiKey(decoded);
-    if (!key) throw new Error('默认 AI 配置中没有可用的 API Key');
-    cloudConfig = {...cloudConfig, key};
-  } catch (error) {
-    console.warn('默认模型 API Key 加载失败', error);
-    throw error;
   }
+  return defaultKeyPromise;
 }
 
 function uid() {return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;}
@@ -339,6 +345,12 @@ async function configureAI() {
     }
     els.aiKey.value = '';
     els.aiDialog.close();
+    try {
+      const defaultKey = await getDefaultModelKey();
+      cloudConfig = {...cloudConfig, key:defaultKey};
+    } catch (error) {
+      alert(`已恢复默认配置，但默认 API Key 加载失败：${error.message || String(error)}`);
+    }
     return;
   }
   let config;
@@ -368,8 +380,10 @@ async function callCloudAI() {
   const raw = els.input.value.trim();
   if (!raw) {els.input.focus(); return;}
   if (!customCloudConfig) {
-    defaultKeyPromise ||= loadDefaultModelKey();
-    try { await defaultKeyPromise; }
+    try {
+      const defaultKey = await getDefaultModelKey();
+      cloudConfig = {...cloudConfig, key:defaultKey};
+    }
     catch (error) {
       alert(`无法载入旧版默认 AI 配置：${error.message || String(error)}`);
       return;
